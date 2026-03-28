@@ -1,0 +1,656 @@
+import io
+import json
+from dataclasses import dataclass
+from typing import Dict, List, Tuple
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+from sklearn.metrics import cohen_kappa_score
+
+
+st.set_page_config(
+    page_title="Auditoría Clínica Sensible y Fiable",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+# -----------------------------
+# Instrument definition
+# -----------------------------
+INSTRUMENT = [
+    {
+        "domain": "Identificación y trazabilidad",
+        "item_code": "ID_01",
+        "item": "Identificación completa y consistente del paciente en todos los apartados.",
+        "standard": "Resolución 1995 de 1999: identificación del usuario como componente básico de la historia clínica.",
+        "weight": 5,
+        "critical": True,
+        "expected_evidence": "Nombre, documento, edad, sexo, asegurador, contacto, fecha de ingreso y servicio coherentes.",
+    },
+    {
+        "domain": "Identificación y trazabilidad",
+        "item_code": "ID_02",
+        "item": "Cada nota tiene fecha, hora, nombre y firma o identificación del profesional responsable.",
+        "standard": "Resolución 1995 de 1999, art. 5.",
+        "weight": 8,
+        "critical": True,
+        "expected_evidence": "Campos completos de fecha/hora/autor/firma en valoración inicial, evoluciones, órdenes y egreso.",
+    },
+    {
+        "domain": "Integridad del registro",
+        "item_code": "IR_01",
+        "item": "La historia es clara, secuencial, sin contradicciones internas y con lenguaje técnico suficiente.",
+        "standard": "Historia clínica integral, secuencial y racionalmente científica.",
+        "weight": 10,
+        "critical": True,
+        "expected_evidence": "Relación lógica entre síntomas, examen, paraclínicos, diagnósticos, plan y epicrisis.",
+    },
+    {
+        "domain": "Integridad del registro",
+        "item_code": "IR_02",
+        "item": "No hay campos esenciales en blanco ni información ambigua que afecte la continuidad del cuidado.",
+        "standard": "Resolución 1995 de 1999, art. 5.",
+        "weight": 6,
+        "critical": False,
+        "expected_evidence": "Campos diligenciados de motivo de consulta, enfermedad actual, antecedentes, examen físico y egreso.",
+    },
+    {
+        "domain": "Coherencia clínica",
+        "item_code": "CC_01",
+        "item": "El diagnóstico principal está sustentado por la clínica y las ayudas diagnósticas registradas.",
+        "standard": "Racionalidad científica del registro y congruencia clínico-diagnóstica.",
+        "weight": 12,
+        "critical": True,
+        "expected_evidence": "Hallazgos compatibles entre síntomas, examen físico, ECG, biomarcadores y diagnóstico final.",
+    },
+    {
+        "domain": "Coherencia clínica",
+        "item_code": "CC_02",
+        "item": "Los diagnósticos secundarios y comorbilidades están correctamente formulados y sustentados.",
+        "standard": "Registro clínico veraz y completo.",
+        "weight": 8,
+        "critical": True,
+        "expected_evidence": "Electrolitos, glucosa u otras pruebas corresponden al diagnóstico secundario formulado.",
+    },
+    {
+        "domain": "Pertinencia terapéutica",
+        "item_code": "PT_01",
+        "item": "El tratamiento indicado es pertinente, está justificado y es coherente con guías vigentes y con la condición del paciente.",
+        "standard": "Buenas prácticas clínicas y manejo basado en evidencia para SCA / condición auditada.",
+        "weight": 12,
+        "critical": True,
+        "expected_evidence": "Tratamiento inicial, indicaciones, contraindicaciones, tiempos clave y justificación de cada conducta.",
+    },
+    {
+        "domain": "Pertinencia terapéutica",
+        "item_code": "PT_02",
+        "item": "Los procedimientos invasivos y medidas de soporte están justificados y con seguimiento documentado.",
+        "standard": "Seguridad del paciente y pertinencia del procedimiento.",
+        "weight": 8,
+        "critical": True,
+        "expected_evidence": "Sonda, oxígeno, monitorización, anticoagulación, reperfusión o equivalentes con motivo clínico explícito.",
+    },
+    {
+        "domain": "Seguridad del paciente",
+        "item_code": "SP_01",
+        "item": "Se identifican riesgos clínicos y se documentan barreras de seguridad o vigilancia de eventos adversos.",
+        "standard": "Política de seguridad del paciente y gestión del riesgo asistencial.",
+        "weight": 10,
+        "critical": True,
+        "expected_evidence": "Alertas, signos de alarma, monitorización, reacciones adversas, vigilancia de complicaciones.",
+    },
+    {
+        "domain": "Seguridad del paciente",
+        "item_code": "SP_02",
+        "item": "Existe continuidad segura del cuidado: educación, signos de alarma, plan de seguimiento y remisiones o controles.",
+        "standard": "Continuidad de la atención y egreso seguro.",
+        "weight": 8,
+        "critical": False,
+        "expected_evidence": "Epicrisis completa, educación al paciente, recomendaciones, controles y medicamentos de egreso.",
+    },
+    {
+        "domain": "Consentimiento y ética",
+        "item_code": "CE_01",
+        "item": "El consentimiento informado evidencia proceso, no solo firma: información, comprensión, voluntariedad y riesgos explicados.",
+        "standard": "Ética médica y consentimiento informado válido.",
+        "weight": 8,
+        "critical": True,
+        "expected_evidence": "Descripción de procedimiento, riesgos, beneficios, alternativas, preguntas resueltas y aceptación libre.",
+    },
+    {
+        "domain": "Consentimiento y ética",
+        "item_code": "CE_02",
+        "item": "La auditoría deja hallazgos, acciones, responsables y fecha de reevaluación.",
+        "standard": "Auditoría para el mejoramiento de la calidad / PAMEC.",
+        "weight": 5,
+        "critical": False,
+        "expected_evidence": "Hallazgos clasificados, plan de mejora, responsable, plazo e indicador de seguimiento.",
+    },
+]
+
+SCALE = {
+    0: "No cumple",
+    1: "Cumple parcial",
+    2: "Cumple completo",
+}
+
+SEVERITY_MAP = {
+    (True, 0): "Crítico",
+    (True, 1): "Mayor",
+    (True, 2): "Sin hallazgo",
+    (False, 0): "Mayor",
+    (False, 1): "Menor",
+    (False, 2): "Sin hallazgo",
+}
+
+
+@dataclass
+class ScoreSummary:
+    score_pct: float
+    critical_failures: int
+    major_findings: int
+    minor_findings: int
+    verdict: str
+    sensitivity_flag: str
+
+
+def get_instrument_df() -> pd.DataFrame:
+    return pd.DataFrame(INSTRUMENT)
+
+
+def instrument_template() -> pd.DataFrame:
+    df = get_instrument_df().copy()
+    df["case_id"] = "CASO-001"
+    df["institution"] = "IPS DEMO"
+    df["service"] = "Urgencias"
+    df["auditor"] = "Auditor 1"
+    df["audit_date"] = pd.Timestamp.today().date().isoformat()
+    df["score"] = 2
+    df["finding"] = ""
+    df["improvement_action"] = ""
+    df["responsible"] = ""
+    df["due_date"] = ""
+    cols = [
+        "case_id", "institution", "service", "auditor", "audit_date", "domain", "item_code", "item",
+        "standard", "weight", "critical", "score", "finding", "improvement_action", "responsible", "due_date"
+    ]
+    return df[cols]
+
+
+def validate_dataset(df: pd.DataFrame) -> Tuple[bool, List[str], pd.DataFrame]:
+    required = {
+        "case_id", "institution", "service", "auditor", "audit_date", "item_code",
+        "score", "finding", "improvement_action", "responsible", "due_date"
+    }
+    errors: List[str] = []
+    working = df.copy()
+
+    missing = required - set(working.columns)
+    if missing:
+        errors.append(f"Faltan columnas obligatorias: {', '.join(sorted(missing))}.")
+        return False, errors, working
+
+    base = get_instrument_df()[["item_code", "domain", "item", "standard", "weight", "critical", "expected_evidence"]]
+    working = working.merge(base, on="item_code", how="left", suffixes=("", "_catalog"))
+
+    if working["domain"].isna().any():
+        bad_codes = sorted(working.loc[working["domain"].isna(), "item_code"].astype(str).unique())
+        errors.append(f"Hay item_code no reconocidos en el catálogo: {', '.join(bad_codes)}.")
+
+    allowed_scores = {0, 1, 2}
+    if not working["score"].isin(allowed_scores).all():
+        errors.append("La columna score solo admite 0, 1 o 2.")
+
+    expected_items = set(base["item_code"])
+    for case_id, grp in working.groupby("case_id"):
+        codes = set(grp["item_code"])
+        if codes != expected_items:
+            missing_codes = sorted(expected_items - codes)
+            extra_codes = sorted(codes - expected_items)
+            if missing_codes:
+                errors.append(f"El caso {case_id} no contiene todos los ítems. Faltan: {', '.join(missing_codes)}.")
+            if extra_codes:
+                errors.append(f"El caso {case_id} tiene ítems extra no válidos: {', '.join(extra_codes)}.")
+
+    # logical validation for actions on low scores
+    low_score_mask = working["score"].isin([0, 1])
+    missing_actions = working.loc[low_score_mask & (working["improvement_action"].fillna("").str.strip() == "")]
+    if not missing_actions.empty:
+        errors.append("Todo ítem con score 0 o 1 debe tener improvement_action.")
+
+    missing_responsible = working.loc[low_score_mask & (working["responsible"].fillna("").str.strip() == "")]
+    if not missing_responsible.empty:
+        errors.append("Todo ítem con score 0 o 1 debe tener responsible.")
+
+    return len(errors) == 0, errors, working
+
+
+def score_case(case_df: pd.DataFrame) -> ScoreSummary:
+    df = case_df.copy()
+    df["max_points"] = df["weight"] * 2
+    df["points"] = df["weight"] * df["score"]
+    df["severity"] = [SEVERITY_MAP[(bool(c), int(s))] for c, s in zip(df["critical"], df["score"])]
+
+    total_score = float(df["points"].sum())
+    total_max = float(df["max_points"].sum())
+    pct = round((total_score / total_max) * 100, 2) if total_max else 0.0
+
+    critical_failures = int(((df["critical"] == True) & (df["score"] == 0)).sum())
+    major_findings = int((df["severity"] == "Mayor").sum())
+    minor_findings = int((df["severity"] == "Menor").sum())
+
+    if critical_failures > 0:
+        verdict = "No aceptable"
+    elif pct < 70:
+        verdict = "No aceptable"
+    elif pct < 85:
+        verdict = "Desempeño inseguro"
+    elif pct < 95:
+        verdict = "Aceptable con mejora prioritaria"
+    else:
+        verdict = "Alto cumplimiento"
+
+    # sensitivity: penalize hidden risk if critical partials accumulate
+    critical_partials = int(((df["critical"] == True) & (df["score"] == 1)).sum())
+    if critical_failures >= 1:
+        sensitivity_flag = "Alta sensibilidad: detectó falla crítica"
+    elif critical_partials >= 3:
+        sensitivity_flag = "Sensibilidad moderada: múltiples parciales críticos"
+    else:
+        sensitivity_flag = "Sensibilidad limitada: sin señal fuerte de riesgo crítico"
+
+    return ScoreSummary(
+        score_pct=pct,
+        critical_failures=critical_failures,
+        major_findings=major_findings,
+        minor_findings=minor_findings,
+        verdict=verdict,
+        sensitivity_flag=sensitivity_flag,
+    )
+
+
+def compute_case_results(df: pd.DataFrame) -> pd.DataFrame:
+    records = []
+    for case_id, grp in df.groupby("case_id"):
+        s = score_case(grp)
+        records.append({
+            "case_id": case_id,
+            "institution": grp["institution"].iloc[0],
+            "service": grp["service"].iloc[0],
+            "auditor": grp["auditor"].iloc[0],
+            "audit_date": grp["audit_date"].iloc[0],
+            "score_pct": s.score_pct,
+            "critical_failures": s.critical_failures,
+            "major_findings": s.major_findings,
+            "minor_findings": s.minor_findings,
+            "verdict": s.verdict,
+            "sensitivity_flag": s.sensitivity_flag,
+        })
+    return pd.DataFrame(records).sort_values(["score_pct", "critical_failures"], ascending=[False, True])
+
+
+def domain_summary(case_df: pd.DataFrame) -> pd.DataFrame:
+    df = case_df.copy()
+    df["points"] = df["weight"] * df["score"]
+    df["max_points"] = df["weight"] * 2
+    out = (
+        df.groupby("domain", as_index=False)
+        .agg(points=("points", "sum"), max_points=("max_points", "sum"))
+    )
+    out["score_pct"] = np.where(out["max_points"] > 0, round((out["points"] / out["max_points"]) * 100, 2), 0)
+    return out.sort_values("score_pct", ascending=True)
+
+
+def reliability_from_two_raters(df1: pd.DataFrame, df2: pd.DataFrame) -> Tuple[pd.DataFrame, float]:
+    a = df1[["case_id", "item_code", "score"]].rename(columns={"score": "score_a"})
+    b = df2[["case_id", "item_code", "score"]].rename(columns={"score": "score_b"})
+    merged = a.merge(b, on=["case_id", "item_code"], how="inner")
+    if merged.empty:
+        raise ValueError("No hay coincidencia entre case_id e item_code de ambos auditores.")
+
+    overall = float(cohen_kappa_score(merged["score_a"], merged["score_b"], weights="quadratic"))
+
+    item_rows = []
+    for item_code, grp in merged.groupby("item_code"):
+        try:
+            kappa = float(cohen_kappa_score(grp["score_a"], grp["score_b"], weights="quadratic"))
+        except Exception:
+            kappa = np.nan
+        agreement = round((grp["score_a"] == grp["score_b"]).mean() * 100, 2)
+        item_rows.append({"item_code": item_code, "weighted_kappa": round(kappa, 4) if pd.notna(kappa) else np.nan, "raw_agreement_pct": agreement})
+    return pd.DataFrame(item_rows).sort_values("weighted_kappa", ascending=True), round(overall, 4)
+
+
+def content_validation_sheet() -> pd.DataFrame:
+    df = get_instrument_df().copy()
+    df["clarity_1_to_4"] = 4
+    df["relevance_1_to_4"] = 4
+    df["coherence_1_to_4"] = 4
+    df["sufficiency_comments"] = ""
+    return df[["domain", "item_code", "item", "standard", "clarity_1_to_4", "relevance_1_to_4", "coherence_1_to_4", "sufficiency_comments"]]
+
+
+def cvi_from_expert_file(df: pd.DataFrame) -> pd.DataFrame:
+    required = {"expert", "item_code", "clarity_1_to_4", "relevance_1_to_4", "coherence_1_to_4"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Faltan columnas para CVI: {', '.join(sorted(missing))}")
+    rows = []
+    for item_code, grp in df.groupby("item_code"):
+        n = len(grp)
+        i_cvi_relevance = (grp["relevance_1_to_4"] >= 3).mean()
+        i_cvi_clarity = (grp["clarity_1_to_4"] >= 3).mean()
+        i_cvi_coherence = (grp["coherence_1_to_4"] >= 3).mean()
+        rows.append({
+            "item_code": item_code,
+            "n_experts": n,
+            "I-CVI_relevance": round(float(i_cvi_relevance), 3),
+            "I-CVI_clarity": round(float(i_cvi_clarity), 3),
+            "I-CVI_coherence": round(float(i_cvi_coherence), 3),
+            "needs_revision": "Sí" if min(i_cvi_relevance, i_cvi_clarity, i_cvi_coherence) < 0.78 else "No",
+        })
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out["S-CVI_avg"] = round(out[["I-CVI_relevance", "I-CVI_clarity", "I-CVI_coherence"]].mean(axis=1).mean(), 3)
+    return out.sort_values(["needs_revision", "I-CVI_relevance", "I-CVI_clarity", "I-CVI_coherence"], ascending=[False, True, True, True])
+
+
+def to_excel_bytes(sheets: Dict[str, pd.DataFrame]) -> bytes:
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        for sheet_name, df in sheets.items():
+            safe_name = str(sheet_name)[:31]
+            df.to_excel(writer, sheet_name=safe_name, index=False)
+    output.seek(0)
+    return output.read()
+
+
+def render_metric_row(summary: ScoreSummary):
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Puntaje global", f"{summary.score_pct}%")
+    c2.metric("Fallas críticas", str(summary.critical_failures))
+    c3.metric("Hallazgos mayores", str(summary.major_findings))
+    c4.metric("Hallazgos menores", str(summary.minor_findings))
+    c5.metric("Veredicto", summary.verdict)
+
+
+def show_download_templates() -> None:
+    template = instrument_template()
+    content_sheet = content_validation_sheet()
+    st.download_button(
+        "Descargar plantilla de auditoría (.xlsx)",
+        data=to_excel_bytes({"audit_template": template}),
+        file_name="audit_template.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    st.download_button(
+        "Descargar plantilla de validación por expertos (.xlsx)",
+        data=to_excel_bytes({"content_validation": content_sheet}),
+        file_name="content_validation_template.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+# -----------------------------
+# Sidebar
+# -----------------------------
+st.sidebar.title("Auditoría Clínica Sensible y Fiable")
+st.sidebar.markdown(
+    "Aplicación para rediseñar, aplicar y validar un instrumento institucional de auditoría de historia clínica orientado a seguridad del paciente."
+)
+mode = st.sidebar.radio(
+    "Modo de trabajo",
+    [
+        "Evaluación individual",
+        "Análisis institucional",
+        "Confiabilidad interevaluador",
+        "Validación por expertos",
+        "Documentación técnica",
+    ],
+)
+show_download_templates()
+
+
+# -----------------------------
+# Views
+# -----------------------------
+if mode == "Evaluación individual":
+    st.title("Evaluación individual del caso auditado")
+    st.caption("Use el formulario o cargue un archivo con la plantilla. La aplicación penaliza fallas críticas y obliga plan de mejora para scores bajos.")
+
+    data_option = st.radio("Fuente de datos", ["Formulario interactivo", "Cargar archivo Excel o CSV"], horizontal=True)
+
+    if data_option == "Formulario interactivo":
+        base = get_instrument_df()
+        with st.form("audit_form"):
+            c1, c2, c3, c4, c5 = st.columns(5)
+            case_id = c1.text_input("ID del caso", value="CASO-001")
+            institution = c2.text_input("Institución", value="IPS DEMO")
+            service = c3.text_input("Servicio", value="Urgencias")
+            auditor = c4.text_input("Auditor", value="Auditor 1")
+            audit_date = c5.date_input("Fecha de auditoría")
+
+            item_results = []
+            for domain, grp in base.groupby("domain"):
+                st.subheader(domain)
+                for row in grp.itertuples(index=False):
+                    st.markdown(f"**{row.item_code}** — {row.item}")
+                    st.caption(f"Estándar: {row.standard} | Evidencia esperada: {row.expected_evidence}")
+                    col_a, col_b, col_c, col_d = st.columns([2, 3, 2, 2])
+                    score_label = col_a.selectbox(
+                        f"Calificación {row.item_code}",
+                        options=["0 - No cumple", "1 - Parcial", "2 - Completo"],
+                        key=f"score_{row.item_code}",
+                    )
+                    finding = col_b.text_input(f"Hallazgo {row.item_code}", key=f"finding_{row.item_code}")
+                    action = col_c.text_input(f"Acción {row.item_code}", key=f"action_{row.item_code}")
+                    responsible = col_d.text_input(f"Responsable {row.item_code}", key=f"resp_{row.item_code}")
+                    due_date = st.text_input(f"Fecha compromiso {row.item_code}", key=f"due_{row.item_code}")
+                    score = int(score_label.split(" - ")[0])
+                    item_results.append({
+                        "case_id": case_id,
+                        "institution": institution,
+                        "service": service,
+                        "auditor": auditor,
+                        "audit_date": str(audit_date),
+                        "item_code": row.item_code,
+                        "score": score,
+                        "finding": finding,
+                        "improvement_action": action,
+                        "responsible": responsible,
+                        "due_date": due_date,
+                    })
+
+            submitted = st.form_submit_button("Evaluar caso")
+
+        if submitted:
+            uploaded_df = pd.DataFrame(item_results)
+            valid, errors, merged_df = validate_dataset(uploaded_df)
+            if not valid:
+                for err in errors:
+                    st.error(err)
+            else:
+                summary = score_case(merged_df)
+                render_metric_row(summary)
+                st.info(summary.sensitivity_flag)
+                detail = merged_df.copy()
+                detail["severity"] = [SEVERITY_MAP[(bool(c), int(s))] for c, s in zip(detail["critical"], detail["score"])]
+                st.dataframe(detail[["domain", "item_code", "item", "score", "severity", "finding", "improvement_action", "responsible", "due_date"]], use_container_width=True)
+                dom = domain_summary(merged_df)
+                fig = px.bar(dom, x="score_pct", y="domain", orientation="h", title="Desempeño por dominio")
+                st.plotly_chart(fig, use_container_width=True)
+                excel_data = to_excel_bytes({"detail": detail, "domains": dom, "summary": pd.DataFrame([summary.__dict__])})
+                st.download_button(
+                    "Descargar informe del caso (.xlsx)",
+                    data=excel_data,
+                    file_name=f"informe_{case_id}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+
+    else:
+        uploaded = st.file_uploader("Cargue un archivo .xlsx o .csv con la plantilla de auditoría", type=["xlsx", "csv"])
+        if uploaded is not None:
+            if uploaded.name.lower().endswith(".csv"):
+                df = pd.read_csv(uploaded)
+            else:
+                df = pd.read_excel(uploaded)
+            valid, errors, merged_df = validate_dataset(df)
+            if not valid:
+                for err in errors:
+                    st.error(err)
+            else:
+                case_ids = sorted(merged_df["case_id"].astype(str).unique())
+                selected_case = st.selectbox("Seleccione caso", case_ids)
+                case_df = merged_df[merged_df["case_id"].astype(str) == str(selected_case)].copy()
+                summary = score_case(case_df)
+                render_metric_row(summary)
+                st.info(summary.sensitivity_flag)
+                detail = case_df.copy()
+                detail["severity"] = [SEVERITY_MAP[(bool(c), int(s))] for c, s in zip(detail["critical"], detail["score"])]
+                st.dataframe(detail[["domain", "item_code", "item", "score", "severity", "finding", "improvement_action", "responsible", "due_date"]], use_container_width=True)
+                dom = domain_summary(case_df)
+                st.plotly_chart(px.bar(dom, x="score_pct", y="domain", orientation="h", title="Desempeño por dominio"), use_container_width=True)
+
+elif mode == "Análisis institucional":
+    st.title("Análisis institucional")
+    st.caption("Cargue varias auditorías con la plantilla. La app consolida hallazgos, sensibilidad y prioridades de mejora institucional.")
+
+    uploaded = st.file_uploader("Cargue auditorías institucionales (.xlsx o .csv)", type=["xlsx", "csv"], key="institutional_upload")
+    if uploaded is not None:
+        df = pd.read_csv(uploaded) if uploaded.name.lower().endswith(".csv") else pd.read_excel(uploaded)
+        valid, errors, merged_df = validate_dataset(df)
+        if not valid:
+            for err in errors:
+                st.error(err)
+        else:
+            results = compute_case_results(merged_df)
+            st.dataframe(results, use_container_width=True)
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Casos auditados", str(results["case_id"].nunique()))
+            c2.metric("Promedio institucional", f"{round(results['score_pct'].mean(), 2)}%")
+            c3.metric("Casos no aceptables", str((results["verdict"] == "No aceptable").sum()))
+            c4.metric("Casos con falla crítica", str((results["critical_failures"] > 0).sum()))
+
+            fig_service = px.box(results, x="service", y="score_pct", title="Distribución del puntaje por servicio")
+            st.plotly_chart(fig_service, use_container_width=True)
+
+            domain_inst = (
+                merged_df.assign(points=lambda d: d["weight"] * d["score"], max_points=lambda d: d["weight"] * 2)
+                .groupby("domain", as_index=False)
+                .agg(points=("points", "sum"), max_points=("max_points", "sum"))
+            )
+            domain_inst["score_pct"] = round((domain_inst["points"] / domain_inst["max_points"]) * 100, 2)
+            st.plotly_chart(px.bar(domain_inst.sort_values("score_pct"), x="score_pct", y="domain", orientation="h", title="Madurez institucional por dominio"), use_container_width=True)
+
+            finding_table = merged_df.copy()
+            finding_table["severity"] = [SEVERITY_MAP[(bool(c), int(s))] for c, s in zip(finding_table["critical"], finding_table["score"])]
+            priority = (
+                finding_table[finding_table["severity"] != "Sin hallazgo"]
+                .groupby(["item_code", "item", "severity"], as_index=False)
+                .size()
+                .sort_values(["severity", "size"], ascending=[True, False])
+            )
+            st.subheader("Priorización de hallazgos")
+            st.dataframe(priority, use_container_width=True)
+
+            export = to_excel_bytes({
+                "case_results": results,
+                "domain_summary": domain_inst,
+                "priority_findings": priority,
+                "raw_data": merged_df,
+            })
+            st.download_button(
+                "Descargar reporte institucional (.xlsx)",
+                data=export,
+                file_name="reporte_institucional_auditoria.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+
+elif mode == "Confiabilidad interevaluador":
+    st.title("Confiabilidad interevaluador")
+    st.caption("Cargue los resultados de dos auditores sobre los mismos casos para medir acuerdo con kappa ponderado.")
+
+    up1 = st.file_uploader("Archivo auditor A", type=["xlsx", "csv"], key="rater_a")
+    up2 = st.file_uploader("Archivo auditor B", type=["xlsx", "csv"], key="rater_b")
+
+    if up1 is not None and up2 is not None:
+        df1 = pd.read_csv(up1) if up1.name.lower().endswith(".csv") else pd.read_excel(up1)
+        df2 = pd.read_csv(up2) if up2.name.lower().endswith(".csv") else pd.read_excel(up2)
+        valid1, errors1, merged1 = validate_dataset(df1)
+        valid2, errors2, merged2 = validate_dataset(df2)
+        if not valid1:
+            for err in errors1:
+                st.error(f"Auditor A: {err}")
+        if not valid2:
+            for err in errors2:
+                st.error(f"Auditor B: {err}")
+        if valid1 and valid2:
+            try:
+                item_kappa, overall = reliability_from_two_raters(merged1, merged2)
+                st.metric("Kappa ponderado global", overall)
+                if overall < 0.60:
+                    st.error("Confiabilidad baja: el instrumento o el entrenamiento de auditores requiere ajuste inmediato.")
+                elif overall < 0.75:
+                    st.warning("Confiabilidad aceptable, pero todavía vulnerable a variación entre auditores.")
+                else:
+                    st.success("Confiabilidad buena para uso institucional supervisado.")
+                st.dataframe(item_kappa, use_container_width=True)
+                st.plotly_chart(px.bar(item_kappa, x="weighted_kappa", y="item_code", orientation="h", title="Kappa por ítem"), use_container_width=True)
+            except Exception as exc:
+                st.error(str(exc))
+
+elif mode == "Validación por expertos":
+    st.title("Validación de contenido por expertos")
+    st.caption("Este módulo apoya la validez de contenido del instrumento con evaluación de claridad, relevancia y coherencia.")
+
+    st.markdown("**Paso 1.** Descargue la plantilla de validación por expertos desde la barra lateral.")
+    st.markdown("**Paso 2.** Consolidar la respuesta de cada experto en un solo archivo con columnas: expert, item_code, clarity_1_to_4, relevance_1_to_4, coherence_1_to_4.")
+
+    uploaded = st.file_uploader("Cargue archivo de expertos", type=["xlsx", "csv"], key="expert_upload")
+    if uploaded is not None:
+        df = pd.read_csv(uploaded) if uploaded.name.lower().endswith(".csv") else pd.read_excel(uploaded)
+        try:
+            cvi = cvi_from_expert_file(df)
+            st.dataframe(cvi, use_container_width=True)
+            needs_revision = int((cvi["needs_revision"] == "Sí").sum())
+            st.metric("Ítems que requieren ajuste", needs_revision)
+            st.plotly_chart(px.bar(cvi, x="item_code", y="I-CVI_relevance", title="I-CVI de relevancia por ítem"), use_container_width=True)
+        except Exception as exc:
+            st.error(str(exc))
+
+else:
+    st.title("Documentación técnica")
+    st.markdown(
+        """
+### Qué resuelve esta app
+- **Aplicación del instrumento** con puntuación ponderada y sensibilidad a hallazgos críticos.
+- **Auditoría útil**, porque obliga acción correctiva, responsable y fecha compromiso en todo ítem con score 0 o 1.
+- **Confiabilidad**, mediante acuerdo interevaluador con **kappa ponderado**.
+- **Validez de contenido**, mediante módulo de expertos y cálculo de **I-CVI / S-CVI**.
+- **Escalamiento institucional**, con tablero por servicio, priorización de hallazgos y exportación a Excel.
+
+### Cómo interpretar los resultados
+- **95–100%**: alto cumplimiento, sin hallazgos críticos.
+- **85–94%**: aceptable con mejora prioritaria.
+- **70–84%**: desempeño inseguro.
+- **<70%** o **al menos una falla crítica**: no aceptable.
+
+### Recomendaciones de implementación
+1. Pilotear el instrumento en al menos 20–30 historias clínicas por servicio.
+2. Entrenar a dos auditores con casos de prueba antes del uso formal.
+3. Aceptar el uso institucional solo si el **kappa ponderado** es adecuado y los expertos no identifican fallas graves de validez de contenido.
+4. Reauditar mensualmente los ítems con mayor criticidad.
+
+### Estructura mínima del repositorio
+- `app.py`
+- `requirements.txt`
+- `README.md`
+- `audit_template.xlsx`
+- `content_validation_template.xlsx`
+        """
+    )

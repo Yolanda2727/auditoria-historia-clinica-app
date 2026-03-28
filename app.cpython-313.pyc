@@ -1,0 +1,63 @@
+# Auditoría Clínica Sensible y Fiable
+
+Aplicación en Streamlit para transformar un checklist simple en un instrumento institucional de auditoría de historia clínica con:
+
+- puntuación ponderada,
+- detección de fallas críticas,
+- validación de contenido por expertos,
+- confiabilidad interevaluador con kappa ponderado,
+- análisis institucional por servicio,
+- exportación a Excel.
+
+## 1. Instalación local
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+## 2. Estructura esperada de la plantilla de auditoría
+
+Columnas obligatorias:
+
+- `case_id`
+- `institution`
+- `service`
+- `auditor`
+- `audit_date`
+- `item_code`
+- `score`
+- `finding`
+- `improvement_action`
+- `responsible`
+- `due_date`
+
+Reglas:
+- `score` solo admite 0, 1 o 2.
+- Si `score` es 0 o 1, debe existir acción de mejora y responsable.
+- Cada caso debe incluir todos los `item_code` del catálogo.
+
+## 3. Despliegue en Streamlit Community Cloud
+
+1. Suba estos archivos a un repositorio de GitHub.
+2. En Streamlit Community Cloud, conecte el repositorio.
+3. Seleccione `app.py` como archivo principal.
+4. Verifique que `requirements.txt` esté en la raíz.
+
+## 4. Uso en Google Colab
+
+Ejecute en una celda:
+
+```python
+!pip install -r requirements.txt
+!streamlit run app.py & npx localtunnel --port 8501
+```
+
+Si prefiere, también puede ejecutar la lógica sin interfaz cargando archivos en pandas y usando las funciones del script.
+
+## 5. Recomendaciones metodológicas
+
+- No use el instrumento sin pilotaje previo.
+- Evalúe confiabilidad entre dos auditores antes de institucionalizarlo.
+- Use el módulo de expertos para refinar claridad, relevancia y coherencia.
+- Recalibre pesos si un comité institucional identifica dominios más críticos.
